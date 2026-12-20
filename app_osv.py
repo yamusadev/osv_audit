@@ -1,0 +1,340 @@
+import io
+import re
+import hmac
+import pandas as pd
+import streamlit as st
+
+
+# ---------------- ЗАЩИТА ПАРОЛЕМ ----------------
+
+def check_password() -> bool:
+    """Возвращает True, если пользователь ввёл верный пароль."""
+    def password_entered():
+        if hmac.compare_digest(st.session_state["password"], st.secrets["app_password"]):
+            st.session_state["password_correct"] = True
+            del st.session_state["password"]  # Не храним пароль в памяти сессии
+        else:
+            st.session_state["password_correct"] = False
+
+    if st.session_state.get("password_correct", False):
+        return True
+
+    st.title("Экспресс-аудит ОСВ из 1С")
+    st.text_input(
+        "Введите пароль для входа",
+        type="password",
+        on_change=password_entered,
+        key="password",
+    )
+    if "password_correct" in st.session_state and not st.session_state["password_correct"]:
+        st.error("Неверный пароль.")
+    return False
+
+
+# ---------------- ЛОГИКА ПАРСИНГА И АУДИТА ----------------
+
+def parse_1c_osv(uploaded_file) -> pd.DataFrame:
+    raw = pd.read_excel(uploaded_file, header=None, dtype=str)
+
+    header_row = None
+    for idx, row in raw.iterrows():
+        row_text = " ".join(str(x) for x in row.dropna())
+        if re.search(r"(Счет|Субконто)", row_text, re.IGNORECASE):
+            header_row = idx
+            break
+
+    if header_row is None:
+        raise ValueError("Не удалось найти строку заголовка ('Счет' или 'Субконто') в файле ОСВ.")
+
+    uploaded_file.seek(0)
+    df = pd.read_excel(uploaded_file, skiprows=header_row + 2, header=None)
+
+    if df.shape[1] < 7:
+        raise ValueError(f"Ожидалось минимум 7 колонок, найдено: {df.shape[1]}")
+
+    df = df.iloc[:, :7].copy()
+    df.columns = [
+        "name",
+        "start_dt", "start_kt",
+        "turn_dt", "turn_kt",
+        "end_dt", "end_kt",
+    ]
+
+    df["name"] = df["name"].astype(str).str.strip()
+    df = df[df["name"].ne("") & df["name"].ne("nan")]
+    df = df[~df["name"].str.match(r"^Итого$", case=False, na=False)]
+
+    num_cols = ["start_dt", "start_kt", "turn_dt", "turn_kt", "end_dt", "end_kt"]
+    for col in num_cols:
+        df[col] = (
+            df[col]
+            .astype(str)
+            .str.replace("\xa0", "", regex=False)
+            .str.replace(" ", "", regex=False)
+            .str.replace(",", ".", regex=False)
+        )
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
+    account_pattern = re.compile(r"^(\d{2}(?:\.[0-9А-Яа-яA-Za-z]{1,3})?)(?:\s|$)")
+    current_acc = None
+    acc_list = []
+
+    for val in df["name"]:
+        match = account_pattern.match(val)
+        if match:
+            current_acc = match.group(1).upper()
+        acc_list.append(current_acc)
+
+    df["account"] = acc_list
+    return df.reset_index(drop=True)
+
+
+def _get_account_row(df: pd.DataFrame, acc_code: str):
+    pattern = rf"^{re.escape(acc_code.upper())}(?:\s|$)"
+    matched = df[df["name"].str.upper().str.match(pattern)]
+    return matched.iloc[0] if not matched.empty else None
+
+
+def _evaluate_vat_pair(
+    check_name: str,
+    base_label: str,
+    base_val: float,
+    vat_label: str,
+    vat_val: float,
+    tolerance: float = 1.0,
+) -> list[dict]:
+    rates = [
+        ("20% (20/120)", 20 / 120),
+        ("10% (10/110)", 10 / 110),
+        ("7% (7/107)", 7 / 107),
+        ("5% (5/105)", 5 / 105),
+    ]
+
+    exact_matches = []
+    for label, factor in rates:
+        expected = round(base_val * factor, 2)
+        if abs(vat_val - expected) <= tolerance:
+            exact_matches.append(label)
+
+    min_vat = round(base_val * (5 / 105), 2)
+    max_vat = round(base_val * (20 / 120), 2)
+
+    if base_val == 0 and vat_val == 0:
+        status = "ОК (движений/остатков нет)"
+        deviation = 0.0
+        expected_str = "0.00"
+    elif exact_matches:
+        matched_label = exact_matches[0]
+        factor = dict(rates)[matched_label]
+        expected_val = round(base_val * factor, 2)
+        deviation = round(vat_val - expected_val, 2)
+        status = f"ОК (сходится по ставке {matched_label})"
+        expected_str = f"{expected_val:.2f}"
+    elif min_vat - tolerance <= vat_val <= max_vat + tolerance:
+        deviation = "-"
+        status = "ПРОВЕРИТЬ (в диапазоне 5%–20%: смешанные ставки или частичный вычет)"
+        expected_str = f"{min_vat:.2f} – {max_vat:.2f}"
+    else:
+        deviation = "-"
+        if vat_val < min_vat:
+            status = f"ОШИБКА: {vat_label} МЕНЬШЕ минимума"
+        else:
+            status = f"ОШИБКА: {vat_label} БОЛЬШЕ максимума (возможен не восстановлен НДС)"
+        expected_str = f"{min_vat:.2f} – {max_vat:.2f}"
+
+    return [{
+        "Проверка": check_name,
+        "База (счет)": base_label,
+        "Сумма базы": round(base_val, 2),
+        "НДС (счет)": vat_label,
+        "Ожидаемый НДС": expected_str,
+        "Факт НДС": round(vat_val, 2),
+        "Отклонение": deviation,
+        "Статус": status,
+    }]
+
+
+def check_vat_all_advances(df: pd.DataFrame, tolerance: float = 1.0) -> pd.DataFrame:
+    r_62_02 = _get_account_row(df, "62.02")
+    r_76_av = _get_account_row(df, "76.АВ")
+    r_60_02 = _get_account_row(df, "60.02")
+    r_76_va = _get_account_row(df, "76.ВА")
+
+    rows = []
+
+    if r_62_02 is not None or r_76_av is not None:
+        end_kt_62 = float(r_62_02["end_kt"]) if r_62_02 is not None else 0.0
+        end_dt_76av = float(r_76_av["end_dt"]) if r_76_av is not None else 0.0
+        turn_kt_62 = float(r_62_02["turn_kt"]) if r_62_02 is not None else 0.0
+        turn_dt_76av = float(r_76_av["turn_dt"]) if r_76_av is not None else 0.0
+        turn_dt_62 = float(r_62_02["turn_dt"]) if r_62_02 is not None else 0.0
+        turn_kt_76av = float(r_76_av["turn_kt"]) if r_76_av is not None else 0.0
+
+        rows.extend(_evaluate_vat_pair(
+            "1. Полученные авансы: конечное сальдо",
+            "Кт 62.02 (кон)", end_kt_62, "Дт 76.АВ (кон)", end_dt_76av, tolerance,
+        ))
+        rows.extend(_evaluate_vat_pair(
+            "2. Полученные авансы: начисление НДС (оборот)",
+            "Оборот Кт 62.02", turn_kt_62, "Оборот Дт 76.АВ", turn_dt_76av, tolerance,
+        ))
+        rows.extend(_evaluate_vat_pair(
+            "3. Полученные авансы: вычет НДС (оборот)",
+            "Оборот Дт 62.02", turn_dt_62, "Оборот Кт 76.АВ", turn_kt_76av, tolerance,
+        ))
+    else:
+        rows.append({
+            "Проверка": "Блок 1: 62.02 vs 76.АВ",
+            "База (счет)": "-", "Сумма базы": 0.0,
+            "НДС (счет)": "-", "Ожидаемый НДС": "0.00",
+            "Факт НДС": 0.0, "Отклонение": 0.0,
+            "Статус": "Счета 62.02 и 76.АВ отсутствуют в выгрузке",
+        })
+
+    if r_60_02 is not None or r_76_va is not None:
+        end_dt_60 = float(r_60_02["end_dt"]) if r_60_02 is not None else 0.0
+        end_kt_76va = float(r_76_va["end_kt"]) if r_76_va is not None else 0.0
+        turn_dt_60 = float(r_60_02["turn_dt"]) if r_60_02 is not None else 0.0
+        turn_kt_76va = float(r_76_va["turn_kt"]) if r_76_va is not None else 0.0
+        turn_kt_60 = float(r_60_02["turn_kt"]) if r_60_02 is not None else 0.0
+        turn_dt_76va = float(r_76_va["turn_dt"]) if r_76_va is not None else 0.0
+
+        rows.extend(_evaluate_vat_pair(
+            "4. Выданные авансы: конечное сальдо",
+            "Дт 60.02 (кон)", end_dt_60, "Кт 76.ВА (кон)", end_kt_76va, tolerance,
+        ))
+        rows.extend(_evaluate_vat_pair(
+            "5. Выданные авансы: вычет НДС (оборот)",
+            "Оборот Дт 60.02", turn_dt_60, "Оборот Кт 76.ВА", turn_kt_76va, tolerance,
+        ))
+        rows.extend(_evaluate_vat_pair(
+            "6. Выданные авансы: восстановление НДС (оборот)",
+            "Оборот Кт 60.02", turn_kt_60, "Оборот Дт 76.ВА", turn_dt_76va, tolerance,
+        ))
+    else:
+        rows.append({
+            "Проверка": "Блок 2: 60.02 vs 76.ВА",
+            "База (счет)": "-", "Сумма базы": 0.0,
+            "НДС (счет)": "-", "Ожидаемый НДС": "0.00",
+            "Факт НДС": 0.0, "Отклонение": 0.0,
+            "Статус": "Счета 60.02 и 76.ВА отсутствуют в выгрузке",
+        })
+
+    return pd.DataFrame(rows)
+
+
+def audit_osv(df: pd.DataFrame, tolerance: float = 1.0) -> dict[str, pd.DataFrame]:
+    results = {}
+
+    red_balance = df[(df["end_dt"] < -0.01) | (df["end_kt"] < -0.01)].copy()
+    red_balance["Комментарий"] = "Красное (отрицательное) конечное сальдо"
+    results["Красное_сальдо"] = red_balance
+
+    acc_60_62 = df[df["account"].astype(str).str.startswith(("60", "62"))].copy()
+    unsettled = acc_60_62[(acc_60_62["end_dt"] > 0.01) & (acc_60_62["end_kt"] > 0.01)].copy()
+    unsettled["Мин_сумма_к_зачету"] = unsettled[["end_dt", "end_kt"]].min(axis=1)
+    unsettled["Комментарий"] = "Одновременно Дт и Кт (вероятно, не зачтен аванс)"
+    results["Незачтенные_авансы_60_62"] = unsettled
+
+    empty_pattern = re.compile(r"(<.*>|пуст|не указан|без договора)", re.IGNORECASE)
+    empty_analytics = df[df["name"].apply(lambda x: bool(empty_pattern.search(x)))].copy()
+    empty_analytics["Комментарий"] = "Пустое или незаполненное субконто"
+    results["Пустая_аналитика"] = empty_analytics
+
+    results["НДС_авансы_сальдо_и_обороты"] = check_vat_all_advances(df, tolerance=tolerance)
+    return results
+
+
+def build_excel_bytes(results: dict[str, pd.DataFrame]) -> bytes:
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        summary_rows = []
+        for sheet_name, data in results.items():
+            summary_rows.append({"Проверка": sheet_name, "Найдено записей": len(data)})
+            if not data.empty:
+                data.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+        pd.DataFrame(summary_rows).to_excel(writer, sheet_name="Сводка", index=False)
+    return buffer.getvalue()
+
+
+# ---------------- ВЕБ-ИНТЕРФЕЙС STREAMLIT ----------------
+
+st.set_page_config(page_title="Экспресс-аудит ОСВ (1С)", layout="wide")
+
+if not check_password():
+    st.stop()
+
+st.title("Экспресс-аудит ОСВ из 1С")
+st.caption("Проверка красного сальдо, незачтенных авансов (60/62), пустой аналитики и НДС с авансов (62.02/76.АВ и 60.02/76.ВА по сальдо и оборотам).")
+
+with st.sidebar:
+    st.header("Настройки")
+    tolerance = st.number_input(
+        "Допуск на округление НДС (₽)",
+        min_value=0.0,
+        max_value=100.0,
+        value=1.0,
+        step=0.5,
+    )
+    st.markdown(
+        "**Как выгрузить ОСВ из 1С:**\n"
+        "- Для проверки НДС с авансов: общая *ОСВ* с галочкой **По субсчетам**.\n"
+        "- Для проверки авансов 60/62: *ОСВ по счету 60/62* с развернутым сальдо по договорам."
+    )
+    if st.button("Выйти"):
+        st.session_state["password_correct"] = False
+        st.rerun()
+
+uploaded_file = st.file_uploader("Загрузите выгрузку ОСВ в формате Excel (.xlsx)", type=["xlsx"])
+
+if uploaded_file is not None:
+    try:
+        with st.spinner("Анализируем файл..."):
+            df = parse_1c_osv(uploaded_file)
+            findings = audit_osv(df, tolerance=tolerance)
+            excel_bytes = build_excel_bytes(findings)
+
+        vat_df = findings["НДС_авансы_сальдо_и_обороты"]
+        vat_issues = vat_df["Статус"].str.contains("ОШИБКА|ПРОВЕРИТЬ", case=False, na=False).sum()
+
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Красное сальдо", len(findings["Красное_сальдо"]))
+        col2.metric("Незачтенные авансы (60/62)", len(findings["Незачтенные_авансы_60_62"]))
+        col3.metric("Пустая аналитика", len(findings["Пустая_аналитика"]))
+        col4.metric("Замечания по НДС (авансы)", int(vat_issues))
+
+        st.download_button(
+            label="Скачать полный отчет (Excel)",
+            data=excel_bytes,
+            file_name="audit_report.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+
+        tab1, tab2, tab3, tab4 = st.tabs([
+            "НДС с авансов (62.02 / 60.02)",
+            "Красное сальдо",
+            "Незачтенные авансы (60/62)",
+            "Пустая аналитика",
+        ])
+
+        with tab1:
+            st.dataframe(vat_df, use_container_width=True, hide_index=True)
+        with tab2:
+            if findings["Красное_сальдо"].empty:
+                st.success("Отрицательных конечных остатков не найдено.")
+            else:
+                st.dataframe(findings["Красное_сальдо"], use_container_width=True, hide_index=True)
+        with tab3:
+            if findings["Незачтенные_авансы_60_62"].empty:
+                st.success("Развернутого сальдо по одному контрагенту/договору не найдено.")
+            else:
+                st.dataframe(findings["Незачтенные_авансы_60_62"], use_container_width=True, hide_index=True)
+        with tab4:
+            if findings["Пустая_аналитика"].empty:
+                st.success("Пустых или незаполненных субконто не найдено.")
+            else:
+                st.dataframe(findings["Пустая_аналитика"], use_container_width=True, hide_index=True)
+
+    except Exception as e:
+        st.error(f"Ошибка при обработке файла: {e}")
