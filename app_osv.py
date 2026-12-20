@@ -12,7 +12,7 @@ def check_password() -> bool:
     def password_entered():
         if hmac.compare_digest(st.session_state["password"], st.secrets["app_password"]):
             st.session_state["password_correct"] = True
-            del st.session_state["password"]  # Не храним пароль в памяти сессии
+            del st.session_state["password"]
         else:
             st.session_state["password_correct"] = False
 
@@ -60,7 +60,8 @@ def parse_1c_osv(uploaded_file) -> pd.DataFrame:
         "end_dt", "end_kt",
     ]
 
-    df["name"] = df["name"].astype(str).str.strip()
+    # Безопасное приведение к строке (убираем NaN / float)
+    df["name"] = df["name"].fillna("").astype(str).str.strip()
     df = df[df["name"].ne("") & df["name"].ne("nan")]
     df = df[~df["name"].str.match(r"^Итого$", case=False, na=False)]
 
@@ -68,6 +69,7 @@ def parse_1c_osv(uploaded_file) -> pd.DataFrame:
     for col in num_cols:
         df[col] = (
             df[col]
+            .fillna(0)
             .astype(str)
             .str.replace("\xa0", "", regex=False)
             .str.replace(" ", "", regex=False)
@@ -76,11 +78,11 @@ def parse_1c_osv(uploaded_file) -> pd.DataFrame:
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
     account_pattern = re.compile(r"^(\d{2}(?:\.[0-9А-Яа-яA-Za-z]{1,3})?)(?:\s|$)")
-    current_acc = None
+    current_acc = ""
     acc_list = []
 
     for val in df["name"]:
-        match = account_pattern.match(val)
+        match = account_pattern.match(str(val))
         if match:
             current_acc = match.group(1).upper()
         acc_list.append(current_acc)
@@ -91,7 +93,7 @@ def parse_1c_osv(uploaded_file) -> pd.DataFrame:
 
 def _get_account_row(df: pd.DataFrame, acc_code: str):
     pattern = rf"^{re.escape(acc_code.upper())}(?:\s|$)"
-    matched = df[df["name"].str.upper().str.match(pattern)]
+    matched = df[df["name"].fillna("").astype(str).str.upper().str.match(pattern, na=False)]
     return matched.iloc[0] if not matched.empty else None
 
 
@@ -230,14 +232,16 @@ def audit_osv(df: pd.DataFrame, tolerance: float = 1.0) -> dict[str, pd.DataFram
     red_balance["Комментарий"] = "Красное (отрицательное) конечное сальдо"
     results["Красное_сальдо"] = red_balance
 
-    acc_60_62 = df[df["account"].astype(str).str.startswith(("60", "62"))].copy()
+    acc_60_62 = df[df["account"].fillna("").astype(str).str.startswith(("60", "62"))].copy()
     unsettled = acc_60_62[(acc_60_62["end_dt"] > 0.01) & (acc_60_62["end_kt"] > 0.01)].copy()
     unsettled["Мин_сумма_к_зачету"] = unsettled[["end_dt", "end_kt"]].min(axis=1)
     unsettled["Комментарий"] = "Одновременно Дт и Кт (вероятно, не зачтен аванс)"
     results["Незачтенные_авансы_60_62"] = unsettled
 
     empty_pattern = re.compile(r"(<.*>|пуст|не указан|без договора)", re.IGNORECASE)
-    empty_analytics = df[df["name"].apply(lambda x: bool(empty_pattern.search(x)))].copy()
+    empty_analytics = df[
+        df["name"].fillna("").astype(str).apply(lambda x: bool(empty_pattern.search(str(x))))
+    ].copy()
     empty_analytics["Комментарий"] = "Пустое или незаполненное субконто"
     results["Пустая_аналитика"] = empty_analytics
 
