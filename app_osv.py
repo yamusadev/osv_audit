@@ -8,7 +8,6 @@ import streamlit as st
 # ---------------- ЗАЩИТА ПАРОЛЕМ ----------------
 
 def check_password() -> bool:
-    """Возвращает True, если пользователь ввёл верный пароль."""
     def password_entered():
         if hmac.compare_digest(st.session_state["password"], st.secrets["app_password"]):
             st.session_state["password_correct"] = True
@@ -31,7 +30,7 @@ def check_password() -> bool:
     return False
 
 
-# ---------------- ЛОГИКА ПАРСИНГА И АУДИТА ----------------
+# ---------------- ПАРСИНГ С СОХРАНЕНИЕМ КОНТРАГЕНТА ----------------
 
 def parse_1c_osv(uploaded_file) -> pd.DataFrame:
     raw = pd.read_excel(uploaded_file, header=None, dtype=str)
@@ -60,7 +59,6 @@ def parse_1c_osv(uploaded_file) -> pd.DataFrame:
         "end_dt", "end_kt",
     ]
 
-    # Безопасное приведение к строке (убираем NaN / float)
     df["name"] = df["name"].fillna("").astype(str).str.strip()
     df = df[df["name"].ne("") & df["name"].ne("nan")]
     df = df[~df["name"].str.match(r"^Итого$", case=False, na=False)]
@@ -78,18 +76,58 @@ def parse_1c_osv(uploaded_file) -> pd.DataFrame:
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
     account_pattern = re.compile(r"^(\d{2}(?:\.[0-9А-Яа-яA-Za-z]{1,3})?)(?:\s|$)")
+    # Строки, которые являются "договором/субконто 2-го уровня", а не контрагентом
+    contract_hint_pattern = re.compile(
+        r"(без договора|<.*>|основной договор|договор\b|№|от\s+\d{2}\.\d{2}\.\d{2,4}|счет\b|не указан|пуст)",
+        re.IGNORECASE,
+    )
+
     current_acc = ""
+    current_counterparty = ""
     acc_list = []
+    cp_list = []
 
     for val in df["name"]:
-        match = account_pattern.match(str(val))
-        if match:
-            current_acc = match.group(1).upper()
+        text = str(val)
+        acc_match = account_pattern.match(text)
+        if acc_match:
+            current_acc = acc_match.group(1).upper()
+            current_counterparty = ""
+        elif not contract_hint_pattern.search(text):
+            # Если это не код счёта и не похоже на договор — запоминаем как контрагента
+            current_counterparty = text
+
         acc_list.append(current_acc)
+        cp_list.append(current_counterparty)
 
     df["account"] = acc_list
+    df["counterparty"] = cp_list
     return df.reset_index(drop=True)
 
+
+def _format_russian_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Переводит технические колонки в понятный бухгалтеру вид."""
+    rename_map = {
+        "account": "Счет",
+        "counterparty": "Контрагент",
+        "name": "Договор / Субконто",
+        "start_dt": "Нач. сальдо Дт",
+        "start_kt": "Нач. сальдо Кт",
+        "turn_dt": "Оборот Дт",
+        "turn_kt": "Оборот Кт",
+        "end_dt": "Кон. сальдо Дт",
+        "end_kt": "Кон. сальдо Кт",
+    }
+    cols_order = [
+        "account", "counterparty", "name",
+        "start_dt", "start_kt", "turn_dt", "turn_kt", "end_dt", "end_kt",
+    ]
+    extra_cols = [c for c in df.columns if c not in cols_order]
+    final_cols = [c for c in cols_order if c in df.columns] + extra_cols
+    return df[final_cols].rename(columns=rename_map)
+
+
+# ---------------- ПРОВЕРКИ ----------------
 
 def _get_account_row(df: pd.DataFrame, acc_code: str):
     pattern = rf"^{re.escape(acc_code.upper())}(?:\s|$)"
@@ -225,26 +263,34 @@ def check_vat_all_advances(df: pd.DataFrame, tolerance: float = 1.0) -> pd.DataF
     return pd.DataFrame(rows)
 
 
-def audit_osv(df: pd.DataFrame, tolerance: float = 1.0) -> dict[str, pd.DataFrame]:
+def audit_osv(df: pd.DataFrame, tolerance: float = 1.0, only_nonzero_end: bool = True) -> dict[str, pd.DataFrame]:
     results = {}
 
+    # 1. Красное сальдо
     red_balance = df[(df["end_dt"] < -0.01) | (df["end_kt"] < -0.01)].copy()
     red_balance["Комментарий"] = "Красное (отрицательное) конечное сальдо"
-    results["Красное_сальдо"] = red_balance
+    results["Красное_сальдо"] = _format_russian_columns(red_balance)
 
+    # 2. Незачтенные авансы на 60 / 62
     acc_60_62 = df[df["account"].fillna("").astype(str).str.startswith(("60", "62"))].copy()
     unsettled = acc_60_62[(acc_60_62["end_dt"] > 0.01) & (acc_60_62["end_kt"] > 0.01)].copy()
-    unsettled["Мин_сумма_к_зачету"] = unsettled[["end_dt", "end_kt"]].min(axis=1)
+    unsettled["Мин. сумма к зачету"] = unsettled[["end_dt", "end_kt"]].min(axis=1)
     unsettled["Комментарий"] = "Одновременно Дт и Кт (вероятно, не зачтен аванс)"
-    results["Незачтенные_авансы_60_62"] = unsettled
+    results["Незачтенные_авансы_60_62"] = _format_russian_columns(unsettled)
 
+    # 3. Пустая аналитика
     empty_pattern = re.compile(r"(<.*>|пуст|не указан|без договора)", re.IGNORECASE)
     empty_analytics = df[
         df["name"].fillna("").astype(str).apply(lambda x: bool(empty_pattern.search(str(x))))
     ].copy()
+    if only_nonzero_end:
+        empty_analytics = empty_analytics[
+            (empty_analytics["end_dt"].abs() > 0.01) | (empty_analytics["end_kt"].abs() > 0.01)
+        ]
     empty_analytics["Комментарий"] = "Пустое или незаполненное субконто"
-    results["Пустая_аналитика"] = empty_analytics
+    results["Пустая_аналитика"] = _format_russian_columns(empty_analytics)
 
+    # 4. Сверка НДС с авансов
     results["НДС_авансы_сальдо_и_обороты"] = check_vat_all_advances(df, tolerance=tolerance)
     return results
 
@@ -269,7 +315,7 @@ if not check_password():
     st.stop()
 
 st.title("Экспресс-аудит ОСВ из 1С")
-st.caption("Проверка красного сальдо, незачтенных авансов (60/62), пустой аналитики и НДС с авансов (62.02/76.АВ и 60.02/76.ВА по сальдо и оборотам).")
+st.caption("Проверка красного сальдо, незачтенных авансов (60/62), пустой аналитики и НДС с авансов (62.02/76.АВ и 60.02/76.ВА).")
 
 with st.sidebar:
     st.header("Настройки")
@@ -279,6 +325,10 @@ with st.sidebar:
         max_value=100.0,
         value=1.0,
         step=0.5,
+    )
+    only_nonzero_end = st.checkbox(
+        "Скрывать нулевые конечные остатки в «Пустой аналитике»",
+        value=True,
     )
     st.markdown(
         "**Как выгрузить ОСВ из 1С:**\n"
@@ -295,7 +345,7 @@ if uploaded_file is not None:
     try:
         with st.spinner("Анализируем файл..."):
             df = parse_1c_osv(uploaded_file)
-            findings = audit_osv(df, tolerance=tolerance)
+            findings = audit_osv(df, tolerance=tolerance, only_nonzero_end=only_nonzero_end)
             excel_bytes = build_excel_bytes(findings)
 
         vat_df = findings["НДС_авансы_сальдо_и_обороты"]
@@ -336,7 +386,7 @@ if uploaded_file is not None:
                 st.dataframe(findings["Незачтенные_авансы_60_62"], use_container_width=True, hide_index=True)
         with tab4:
             if findings["Пустая_аналитика"].empty:
-                st.success("Пустых или незаполненных субконто не найдено.")
+                st.success("Пустых или незаполненных субконто с остатком на конец периода не найдено.")
             else:
                 st.dataframe(findings["Пустая_аналитика"], use_container_width=True, hide_index=True)
 
