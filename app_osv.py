@@ -262,4 +262,220 @@ def check_vat_all_advances(df: pd.DataFrame, tolerance: float = 1.0) -> pd.DataF
 
     if r_60_02 is not None or r_76_va is not None:
         end_dt_60 = float(r_60_02["end_dt"]) if r_60_02 is not None else 0.0
-        end_kt_76va = float(r_76_va["
+        end_kt_76va = float(r_76_va["end_kt"]) if r_76_va is not None else 0.0
+        turn_dt_60 = float(r_60_02["turn_dt"]) if r_60_02 is not None else 0.0
+        turn_kt_76va = float(r_76_va["turn_kt"]) if r_76_va is not None else 0.0
+        turn_kt_60 = float(r_60_02["turn_kt"]) if r_60_02 is not None else 0.0
+        turn_dt_76va = float(r_76_va["turn_dt"]) if r_76_va is not None else 0.0
+
+        rows.extend(_evaluate_vat_pair(
+            "4. Выданные авансы: конечное сальдо",
+            "Дт 60.02 (кон)", end_dt_60, "Кт 76.ВА (кон)", end_kt_76va, tolerance,
+        ))
+        rows.extend(_evaluate_vat_pair(
+            "5. Выданные авансы: вычет НДС (оборот)",
+            "Оборот Дт 60.02", turn_dt_60, "Оборот Кт 76.ВА", turn_kt_76va, tolerance,
+        ))
+        rows.extend(_evaluate_vat_pair(
+            "6. Выданные авансы: восстановление НДС (оборот)",
+            "Оборот Кт 60.02", turn_kt_60, "Оборот Дт 76.ВА", turn_dt_76va, tolerance,
+        ))
+    else:
+        rows.append({
+            "Проверка": "Блок 2: 60.02 vs 76.ВА",
+            "База (счет)": "-", "Сумма базы": 0.0,
+            "НДС (счет)": "-", "Ожидаемый НДС": "0.00",
+            "Факт НДС": 0.0, "Отклонение": 0.0,
+            "Статус": "Счета 60.02 и 76.ВА отсутствуют в выгрузке",
+        })
+
+    return pd.DataFrame(rows)
+
+
+def audit_osv(df: pd.DataFrame, tolerance: float = 1.0, only_nonzero_end: bool = True) -> dict[str, pd.DataFrame]:
+    results = {}
+
+    # 1. Красное сальдо
+    red_balance = df[(df["end_dt"] < -0.01) | (df["end_kt"] < -0.01)].copy()
+    red_balance["Комментарий"] = "Красное (отрицательное) конечное сальдо"
+    results["Красное_сальдо"] = _format_russian_columns(red_balance)
+
+    # 2. Незачтенные авансы на 60 / 62
+    acc_60_62 = df[df["account"].fillna("").astype(str).str.startswith(("60", "62"))].copy()
+    unsettled = acc_60_62[(acc_60_62["end_dt"] > 0.01) & (acc_60_62["end_kt"] > 0.01)].copy()
+    unsettled["Мин. сумма к зачету"] = unsettled[["end_dt", "end_kt"]].min(axis=1)
+    unsettled["Комментарий"] = "Одновременно Дт и Кт (вероятно, не зачтен аванс)"
+    results["Незачтенные_авансы_60_62"] = _format_russian_columns(unsettled)
+
+    # 3. Пустая аналитика
+    empty_pattern = re.compile(r"(<.*>|пуст|не указан|без договора)", re.IGNORECASE)
+    empty_analytics = df[
+        df["name"].fillna("").astype(str).apply(lambda x: bool(empty_pattern.search(str(x))))
+    ].copy()
+    if only_nonzero_end:
+        empty_analytics = empty_analytics[
+            (empty_analytics["end_dt"].abs() > 0.01) | (empty_analytics["end_kt"].abs() > 0.01)
+        ]
+    empty_analytics["Комментарий"] = "Пустое или незаполненное субконто"
+    results["Пустая_аналитика"] = _format_russian_columns(empty_analytics)
+
+    # 4. Сверка НДС с авансов
+    results["НДС_авансы_сальдо_и_обороты"] = check_vat_all_advances(df, tolerance=tolerance)
+    return results
+
+
+def build_excel_bytes(results: dict[str, pd.DataFrame]) -> bytes:
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        summary_rows = []
+        for sheet_name, data in results.items():
+            summary_rows.append({"Проверка": sheet_name, "Найдено записей": len(data)})
+            if not data.empty:
+                data.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+        pd.DataFrame(summary_rows).to_excel(writer, sheet_name="Сводка", index=False)
+    return buffer.getvalue()
+
+
+# ---------------- ВЕБ-ИНТЕРФЕЙС STREAMLIT ----------------
+
+st.set_page_config(page_title="Экспресс-аудит ОСВ (1С)", layout="wide")
+
+if not check_password():
+    st.stop()
+
+st.title("Экспресс-аудит ОСВ из 1С")
+st.caption("Проверка красного сальдо, незачтенных авансов (60/62), пустой аналитики, НДС с авансов и сверка Акта сверки с 76.АВ / 76.ВА.")
+
+with st.sidebar:
+    st.header("Настройки")
+    tolerance = st.number_input(
+        "Допуск на округление НДС (₽)",
+        min_value=0.0,
+        max_value=100.0,
+        value=1.0,
+        step=0.5,
+    )
+    only_nonzero_end = st.checkbox(
+        "Скрывать нулевые конечные остатки в «Пустой аналитике»",
+        value=True,
+    )
+    st.markdown(
+        "**Как выгрузить ОСВ из 1С:**\n"
+        "- Для проверки НДС с авансов: общая *ОСВ* с галочкой **По субсчетам**.\n"
+        "- Для проверки авансов 60/62: *ОСВ по счету 60/62* с развернутым сальдо по договорам."
+    )
+    if st.button("Выйти"):
+        st.session_state["password_correct"] = False
+        st.rerun()
+
+tab_main, tab_act = st.tabs([
+    "1. Аудит ОСВ",
+    "2. Акт сверки vs 76.АВ / 76.ВА",
+])
+
+with tab_main:
+    uploaded_file = st.file_uploader("Загрузите выгрузку ОСВ в формате Excel (.xlsx)", type=["xlsx"], key="osv_main")
+
+    if uploaded_file is not None:
+        try:
+            with st.spinner("Анализируем файл..."):
+                df = parse_1c_osv(uploaded_file)
+                findings = audit_osv(df, tolerance=tolerance, only_nonzero_end=only_nonzero_end)
+                excel_bytes = build_excel_bytes(findings)
+
+            vat_df = findings["НДС_авансы_сальдо_и_обороты"]
+            vat_issues = vat_df["Статус"].str.contains("ОШИБКА|ПРОВЕРИТЬ", case=False, na=False).sum()
+
+            col1, col2, col3, col4 = st.columns(4)
+            col1.metric("Красное сальдо", len(findings["Красное_сальдо"]))
+            col2.metric("Незачтенные авансы (60/62)", len(findings["Незачтенные_авансы_60_62"]))
+            col3.metric("Пустая аналитика", len(findings["Пустая_аналитика"]))
+            col4.metric("Замечания по НДС (авансы)", int(vat_issues))
+
+            st.download_button(
+                label="Скачать полный отчет (Excel)",
+                data=excel_bytes,
+                file_name="audit_report.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+            )
+
+            sub1, sub2, sub3, sub4 = st.tabs([
+                "НДС с авансов (62.02 / 60.02)",
+                "Красное сальдо",
+                "Незачтенные авансы (60/62)",
+                "Пустая аналитика",
+            ])
+
+            with sub1:
+                st.dataframe(vat_df, use_container_width=True, hide_index=True)
+            with sub2:
+                if findings["Красное_сальдо"].empty:
+                    st.success("Отрицательных конечных остатков не найдено.")
+                else:
+                    st.dataframe(findings["Красное_сальдо"], use_container_width=True, hide_index=True)
+            with sub3:
+                if findings["Незачтенные_авансы_60_62"].empty:
+                    st.success("Развернутого сальдо по одному контрагенту/договору не найдено.")
+                else:
+                    st.dataframe(findings["Незачтенные_авансы_60_62"], use_container_width=True, hide_index=True)
+            with sub4:
+                if findings["Пустая_аналитика"].empty:
+                    st.success("Пустых или незаполненных субконто с остатком на конец периода не найдено.")
+                else:
+                    st.dataframe(findings["Пустая_аналитика"], use_container_width=True, hide_index=True)
+
+        except Exception as e:
+            st.error(f"Ошибка при обработке файла: {e}")
+
+with tab_act:
+    st.subheader("Сверка: Акт сверки vs ОСВ 76.АВ / 76.ВА")
+    st.caption("Для контрагентов с фиксированной ставкой НДС: сравнивает конечный аванс по Акту сверки с остатком на 76.АВ или 76.ВА.")
+
+    c1, c2 = st.columns(2)
+    acc_type = c1.selectbox("Счет для проверки", ["76.АВ (полученные авансы)", "76.ВА (выданные авансы)"])
+    vat_label = c2.selectbox("Фиксированная ставка НДС", ["22%", "20%", "10%", "7%", "5%"])
+    rate_map = {
+        "22%": 22 / 122,
+        "20%": 20 / 120,
+        "10%": 10 / 110,
+        "7%": 7 / 107,
+        "5%": 5 / 105,
+    }
+
+    act_file = st.file_uploader("Загрузите Акт сверки (.xlsx)", type=["xlsx"], key="act_file")
+    osv76_file = st.file_uploader("Загрузите ОСВ по 76.АВ или 76.ВА (.xlsx)", type=["xlsx"], key="osv76_file")
+
+    if act_file and osv76_file:
+        try:
+            act_dt, act_kt = parse_reconciliation_act_saldo(act_file)
+            df_76 = parse_1c_osv(osv76_file)
+
+            is_av = acc_type.startswith("76.АВ")
+            advance_sum = act_kt if is_av else act_dt
+            row_76 = _get_account_row(df_76, "76.АВ" if is_av else "76.ВА")
+            fact_vat = (float(row_76["end_dt"]) if is_av else float(row_76["end_kt"])) if row_76 is not None else 0.0
+
+            expected_vat = round(advance_sum * rate_map[vat_label], 2)
+            diff = round(fact_vat - expected_vat, 2)
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Аванс по Акту сверки", f"{advance_sum:,.2f} ₽")
+            m2.metric(f"Расчётный НДС ({vat_label})", f"{expected_vat:,.2f} ₽")
+            m3.metric("Факт по ОСВ", f"{fact_vat:,.2f} ₽")
+            m4.metric("Отклонение", f"{diff:,.2f} ₽")
+
+            if abs(diff) <= tolerance:
+                st.success("Всё сходится: НДС с авансов отражён верно.")
+            elif diff > 0:
+                st.warning(
+                    "Факт БОЛЬШЕ расчёта — вероятнее всего, по закрытым авансам "
+                    + ("не принят к вычету НДС (76.АВ)." if is_av else "не восстановлен НДС (76.ВА).")
+                )
+            else:
+                st.error(
+                    "Факт МЕНЬШЕ расчёта — по авансу "
+                    + ("не начислен НДС (не выписан авансовый с/ф на 76.АВ)." if is_av else "не принят к вычету НДС на 76.ВА.")
+                )
+        except Exception as e:
+            st.error(f"Ошибка при сверке: {e}")
